@@ -1,0 +1,7 @@
+//! Fixed-point, single-side order-book simulation for Rattle.
+#![dialect(Rust)]
+
+mod engine;
+mod pricing;
+
+pub use engine::{Error, Fill, Level, Side, SCALE, simulate};

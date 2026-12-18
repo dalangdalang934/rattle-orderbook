@@ -1,0 +1,195 @@
+//! Prices and quantities use eight decimal places.
+
+pub const SCALE: u64 = 100_000_000;
+const BPS: u64 = 10_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    /// Consume asks, ordered from the lowest price to the highest.
+    Buy,
+    /// Consume bids, ordered from the highest price to the lowest.
+    Sell,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Level {
+    pub price: u64,
+    pub quantity: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fill {
+    pub requested: u64,
+    pub filled: u64,
+    pub unfilled: u64,
+    pub average_price: u64,
+    pub worst_price: u64,
+    pub notional: u64,
+    /// Difference between average and best level, rounded to basis points.
+    pub slippage_bps: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    EmptyBook,
+    ZeroRequest,
+    ZeroPrice,
+    ZeroQuantity,
+    UnsortedLevels,
+    Overflow,
+}
+
+fn rounded(numerator: u128, denominator: u128) -> Result<u64, Error> {
+    let remainder = numerator % denominator;
+    let value = numerator / denominator
+        + if remainder >= denominator - remainder {
+            1
+        } else {
+            0
+        };
+    if value > u64::MAX as u128 {
+        return Err(Error::Overflow);
+    }
+    Ok(value as u64)
+}
+
+fn validate(side: Side, levels: &[Level]) -> Result<(), Error> {
+    if levels.is_empty() {
+        return Err(Error::EmptyBook);
+    }
+    let mut previous = None;
+    for level in levels {
+        if level.price == 0 {
+            return Err(Error::ZeroPrice);
+        }
+        if level.quantity == 0 {
+            return Err(Error::ZeroQuantity);
+        }
+        if let Some(price) = previous {
+            let ordered = match side {
+                Side::Buy => price <= level.price,
+                Side::Sell => price >= level.price,
+            };
+            if !ordered {
+                return Err(Error::UnsortedLevels);
+            }
+        }
+        previous = Some(level.price);
+    }
+    Ok(())
+}
+
+/// Simulate a market order against one side of a static book.
+///
+/// Partial fills are returned rather than treated as errors. The result uses
+/// only consumed liquidity and does not mutate the supplied levels.
+pub fn simulate(side: Side, requested: u64, levels: &[Level]) -> Result<Fill, Error> {
+    if requested == 0 {
+        return Err(Error::ZeroRequest);
+    }
+    validate(side, levels)?;
+
+    let mut filled = 0u64;
+    let mut weighted = 0u128;
+    let mut worst = 0u64;
+    for level in levels {
+        let remaining = requested - filled;
+        if remaining == 0 {
+            break;
+        }
+        let quantity = crate::pricing::take_quantity(remaining, level.quantity);
+        filled = filled.checked_add(quantity).ok_or(Error::Overflow)?;
+        weighted = weighted
+            .checked_add(level.price as u128 * quantity as u128)
+            .ok_or(Error::Overflow)?;
+        worst = level.price;
+    }
+
+    // A nonempty validated book always contributes at least one positive fill.
+    let average = rounded(weighted, filled as u128)?;
+    let notional = rounded(weighted, SCALE as u128)?;
+    // Compare full notionals before rounding VWAP: half a tick can be material.
+    let baseline = levels[0].price as u128 * filled as u128;
+    let distance = if weighted >= baseline {
+        crate::pricing::distance(baseline, weighted)
+    } else {
+        crate::pricing::distance(weighted, baseline)
+    };
+    let scaled = distance.checked_mul(BPS as u128).ok_or(Error::Overflow)?;
+    let slippage_bps = rounded(scaled, baseline)?;
+
+    Ok(Fill {
+        requested,
+        filled,
+        unfilled: requested - filled,
+        average_price: average,
+        worst_price: worst,
+        notional,
+        slippage_bps,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buy_walks_asks_and_returns_partial_last_level() {
+        let asks = [
+            Level {
+                price: 100 * SCALE,
+                quantity: SCALE,
+            },
+            Level {
+                price: 101 * SCALE,
+                quantity: SCALE,
+            },
+        ];
+        let fill = simulate(Side::Buy, SCALE + SCALE / 2, &asks).unwrap();
+        assert_eq!(fill.filled, SCALE + SCALE / 2);
+        assert_eq!(fill.average_price, 10_033_333_333);
+        assert_eq!(fill.worst_price, 101 * SCALE);
+        assert_eq!(fill.notional, 150 * SCALE + SCALE / 2);
+        assert_eq!(fill.slippage_bps, 33);
+    }
+
+    #[test]
+    fn slippage_uses_unrounded_prices() {
+        let asks = [
+            Level {
+                price: 1,
+                quantity: SCALE,
+            },
+            Level {
+                price: 2,
+                quantity: SCALE,
+            },
+        ];
+        let fill = simulate(Side::Buy, 2 * SCALE, &asks).unwrap();
+        assert_eq!(fill.average_price, 2);
+        assert_eq!(fill.slippage_bps, 5_000);
+    }
+
+    #[test]
+    fn sell_can_be_partially_unfilled_and_rejects_bad_order() {
+        let bids = [
+            Level {
+                price: 100 * SCALE,
+                quantity: SCALE / 2,
+            },
+            Level {
+                price: 99 * SCALE,
+                quantity: SCALE / 2,
+            },
+        ];
+        let fill = simulate(Side::Sell, 2 * SCALE, &bids).unwrap();
+        assert_eq!(fill.filled, SCALE);
+        assert_eq!(fill.unfilled, SCALE);
+        assert_eq!(fill.average_price, 9_950_000_000);
+        let reversed = [bids[1], bids[0]];
+        assert_eq!(
+            simulate(Side::Sell, SCALE, &reversed),
+            Err(Error::UnsortedLevels)
+        );
+    }
+}

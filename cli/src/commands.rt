@@ -1,0 +1,92 @@
+use rattle_orderbook::{Error, Level, SCALE, Side, simulate};
+
+const USAGE: &str = "Rattle Orderbook | 订单簿深度模拟
+  orderbook buy  REQUEST ASK_PRICE:QTY ...
+  orderbook sell REQUEST BID_PRICE:QTY ...
+
+Buy asks must run lowest to highest; sell bids highest to lowest.
+Example: ./orderbook buy 1.5 100:1 101:1";
+
+fn message(error: Error) -> &'static str {
+    match error {
+        Error::EmptyBook => "provide at least one level",
+        Error::ZeroRequest => "requested quantity must be positive",
+        Error::ZeroPrice => "level price must be positive",
+        Error::ZeroQuantity => "level quantity must be positive",
+        Error::UnsortedLevels => "levels are not ordered best to worst for this side",
+        Error::Overflow => "value exceeds the supported range",
+    }
+}
+
+fn decimal(text: &str) -> Result<u64, &'static str> {
+    let invalid = "expected a nonnegative decimal with at most 8 places";
+    let (whole, fraction) = match text.split_once('.') {
+        Some((_, "")) => return Err(invalid),
+        Some(parts) => parts,
+        None => (text, ""),
+    };
+    if whole.is_empty() || fraction.len() > 8 {
+        return Err(invalid);
+    }
+    let mut value = 0u64;
+    for part in [whole, fraction] {
+        for digit in part.bytes() {
+            if !digit.is_ascii_digit() {
+                return Err(invalid);
+            }
+            value = value.checked_mul(10).ok_or("number too large")?;
+            value = value
+                .checked_add((digit - b'0') as u64)
+                .ok_or("number too large")?;
+        }
+    }
+    for _ in fraction.len()..8 {
+        value = value.checked_mul(10).ok_or("number too large")?;
+    }
+    Ok(value)
+}
+
+fn display(value: u64) -> String {
+    format!("{}.{:08}", value / SCALE, value % SCALE)
+}
+
+fn run(args: &[String]) -> Result<(), &'static str> {
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    if args.len() < 3 {
+        return Err(USAGE);
+    }
+    let side = match args[0].as_str() {
+        "buy" => Side::Buy,
+        "sell" => Side::Sell,
+        _ => return Err("side must be buy or sell"),
+    };
+    let requested = decimal(&args[1])?;
+    let mut levels = Vec::new();
+    for raw in &args[2..] {
+        let (price, quantity) = raw.split_once(':').ok_or("expected PRICE:QTY")?;
+        levels.push(Level {
+            price: decimal(price)?,
+            quantity: decimal(quantity)?,
+        });
+    }
+    let fill = simulate(side, requested, &levels).map_err(message)?;
+    println!("requested = {}", display(fill.requested));
+    println!("filled = {}", display(fill.filled));
+    println!("unfilled = {}", display(fill.unfilled));
+    println!("average_price = {}", display(fill.average_price));
+    println!("worst_price = {}", display(fill.worst_price));
+    println!("notional = {}", display(fill.notional));
+    println!("slippage_bps = {}", fill.slippage_bps);
+    Ok(())
+}
+
+pub fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Err(error) = run(&args) {
+        eprintln!("{error}");
+        std::process::exit(2);
+    }
+}
